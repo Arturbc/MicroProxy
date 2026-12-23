@@ -234,202 +234,198 @@ namespace MicroProxy.Models
                             request.Timeout = site.SegundosTempoMax;
                             response.Timeout = site.SegundosTempoMax;
 
-                            if (HttpMethods.IsOptions(request.Method)) { response.StatusCode = StatusCodes.Status204NoContent; }
-                            else
+                            var pathDiretorioArquivo = "";
+
+                            if (!HttpMethods.IsConnect(request.Method))
                             {
-                                var pathDiretorioArquivo = "";
+                                if (pathUrlAtual != null && melhorBind != null && melhorBind.Segments.Length > 1 && pathUrlDestino.StartsWith(melhorBind.AbsolutePath))
+                                { pathUrlDestino = '/' + string.Join('/', pathUrlDestino.TrimStart('/').Split('/')[(melhorBind.Segments.Length - 1)..]); }
+                            }
 
-                                if (!HttpMethods.IsConnect(request.Method))
+                            if (HttpMethods.IsGet(request.Method) && Path.HasExtension(pathUrlDestino)
+                                && configuracao.ArquivosEstaticos != null && configuracao.ArquivosEstaticos != "")
+                            {
+                                pathDiretorioArquivo = ProcessarPath(configuracao.ArquivosEstaticos.ProcessarStringSubstituicao(site));
+
+                                try { site.RespBody = await response.SendFileAsync(pathDiretorioArquivo, pathUrlDestino.TrimStart('/'), context.RequestAborted); }
+                                catch (Exception ex) when (ex.Contains([typeof(DirectoryNotFoundException), typeof(FileNotFoundException)])) { pathDiretorioArquivo = ""; }
+                            }
+
+                            if (pathDiretorioArquivo == "")
+                            {
+                                var tcpClient = await ConnectionPool.GetConnectionAsync(urlDestino.Host, urlDestino.Port, site.PoolConexoes, context.RequestAborted);
+                                tcpClient.NoDelay = site.SemDelay;
+                                tcpClient.ReceiveTimeout = (int)TimeSpan.FromSeconds(site.SegundosTempoMax).TotalMilliseconds;
+                                tcpClient.SendTimeout = (int)TimeSpan.FromSeconds(site.SegundosTempoMax).TotalMilliseconds;
+
+                                if (site.LimitarPoolBuffer)
                                 {
-                                    if (pathUrlAtual != null && melhorBind != null && melhorBind.Segments.Length > 1 && pathUrlDestino.StartsWith(melhorBind.AbsolutePath))
-                                    { pathUrlDestino = '/' + string.Join('/', pathUrlDestino.TrimStart('/').Split('/')[(melhorBind.Segments.Length - 1)..]); }
+                                    if (site.BufferReq > 0) { tcpClient.ReceiveBufferSize = site.BufferReq; }
+                                    if (site.BufferResp > 0) { tcpClient.SendBufferSize = site.BufferResp; }
                                 }
 
-                                if (HttpMethods.IsGet(request.Method) && Path.HasExtension(pathUrlDestino)
-                                    && configuracao.ArquivosEstaticos != null && configuracao.ArquivosEstaticos != "")
-                                {
-                                    pathDiretorioArquivo = ProcessarPath(configuracao.ArquivosEstaticos.ProcessarStringSubstituicao(site));
+                                var serverStream = tcpClient.GetStream();
+                                var serverSslStream = new SslStream(serverStream);
+                                var destinoHttps = urlDestino.Scheme.Equals("https", sc);
+                                var serverStreamEmUso = destinoHttps ? (Stream)serverSslStream : serverStream;
 
-                                    try { site.RespBody = await response.SendFileAsync(pathDiretorioArquivo, pathUrlDestino.TrimStart('/'), context.RequestAborted); }
-                                    catch (Exception ex) when (ex.Contains([typeof(DirectoryNotFoundException), typeof(FileNotFoundException)])) { pathDiretorioArquivo = ""; }
+                                if (destinoHttps)
+                                {
+                                    var sslClientAuth = new SslClientAuthenticationOptions();
+                                    if (request.Body.BaseStream is SslStream sslStream && sslStream.RemoteCertificate != null) { sslClientAuth.ClientCertificates = [sslStream.RemoteCertificate]; }
+                                    if (site.IgnorarCertificadoDestino) { sslClientAuth.RemoteCertificateValidationCallback = (sender, cert, chain, errors) => true; }
+                                    await serverSslStream.AuthenticateAsClientAsync(sslClientAuth, context.RequestAborted);
                                 }
 
-                                if (pathDiretorioArquivo == "")
+                                try
                                 {
-                                    var tcpClient = await ConnectionPool.GetConnectionAsync(urlDestino.Host, urlDestino.Port, site.PoolConexoes, context.RequestAborted);
-                                    tcpClient.NoDelay = site.SemDelay;
-                                    tcpClient.ReceiveTimeout = (int)TimeSpan.FromSeconds(site.SegundosTempoMax).TotalMilliseconds;
-                                    tcpClient.SendTimeout = (int)TimeSpan.FromSeconds(site.SegundosTempoMax).TotalMilliseconds;
-
-                                    if (site.LimitarPoolBuffer)
+                                    if (HttpMethods.IsConnect(request.Method) && site.UrlsDestinos.Length == 0)
                                     {
-                                        if (site.BufferReq > 0) { tcpClient.ReceiveBufferSize = site.BufferReq; }
-                                        if (site.BufferResp > 0) { tcpClient.SendBufferSize = site.BufferResp; }
+                                        using var streamProxy = serverStreamEmUso;
+                                        response.Headers.Connection = "close";
+                                        await response.CompleteAsync();
+                                        tarefasAsync.Add(request.Body.BaseStream.CopyToAsync(streamProxy, context.RequestAborted));
+                                        tarefasAsync.Add(streamProxy.CopyToAsync(response.Body.BaseStream, context.RequestAborted));
+                                        await Task.WhenAny(tarefasAsync);
                                     }
-
-                                    var serverStream = tcpClient.GetStream();
-                                    var serverSslStream = new SslStream(serverStream);
-                                    var destinoHttps = urlDestino.Scheme.Equals("https", sc);
-                                    var serverStreamEmUso = destinoHttps ? (Stream)serverSslStream : serverStream;
-
-                                    if (destinoHttps)
+                                    else
                                     {
-                                        var sslClientAuth = new SslClientAuthenticationOptions();
-                                        if (request.Body.BaseStream is SslStream sslStream && sslStream.RemoteCertificate != null) { sslClientAuth.ClientCertificates = [sslStream.RemoteCertificate]; }
-                                        if (site.IgnorarCertificadoDestino) { sslClientAuth.RemoteCertificateValidationCallback = (sender, cert, chain, errors) => true; }
-                                        await serverSslStream.AuthenticateAsClientAsync(sslClientAuth, context.RequestAborted);
-                                    }
+                                        site.UrlDestino = $"{site.UrlDestino.TrimEnd('/')}{pathUrlDestino}";
+                                        urlDestino = new(site.UrlDestino);
 
-                                    try
-                                    {
-                                        if (HttpMethods.IsConnect(request.Method) && site.UrlsDestinos.Length == 0)
+                                        if (!response.HasStarted)
                                         {
-                                            using var streamProxy = serverStreamEmUso;
-                                            response.Headers.Connection = "close";
-                                            await response.CompleteAsync();
-                                            tarefasAsync.Add(request.Body.BaseStream.CopyToAsync(streamProxy, context.RequestAborted));
-                                            tarefasAsync.Add(streamProxy.CopyToAsync(response.Body.BaseStream, context.RequestAborted));
-                                            await Task.WhenAny(tarefasAsync);
-                                        }
-                                        else
-                                        {
-                                            site.UrlDestino = $"{site.UrlDestino.TrimEnd('/')}{pathUrlDestino}";
-                                            urlDestino = new(site.UrlDestino);
-
-                                            if (!response.HasStarted)
+                                            tarefasAsync.Add(Task.Run(async () =>
                                             {
-                                                tarefasAsync.Add(Task.Run(async () =>
+                                                using var memoryReq = new MemoryStream();
+                                                var headersReq = request.Headers.ToDictionary(scr);
+
+                                                headersReq = site.ProcessarHeaders(headersReq, site.RequestHeadersAdicionais);
+                                                site.ReqHeaders = JsonConvert.SerializeObject(headersReq.OrderBy(h => h.Key).ToDictionary(scr), Formatting.None,
+                                                    new JsonSerializerSettings() { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
+                                                var cabecalho = MontarCabecalhoPacote(request.Protocol, pathUrlDestino, request.Method, headersReq);
+
+                                                if (request.Body.CanRead) { request.EnableBuffering(); if (request.Body.CanSeek) { request.Body.Seek(0, SeekOrigin.Begin); } }
+
+                                                try
                                                 {
-                                                    using var memoryReq = new MemoryStream();
-                                                    var headersReq = request.Headers.ToDictionary(scr);
-
-                                                    headersReq = site.ProcessarHeaders(headersReq, site.RequestHeadersAdicionais);
-                                                    site.ReqHeaders = JsonConvert.SerializeObject(headersReq.OrderBy(h => h.Key).ToDictionary(scr), Formatting.None,
-                                                        new JsonSerializerSettings() { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
-                                                    var cabecalho = MontarCabecalhoPacote(request.Protocol, pathUrlDestino, request.Method, headersReq);
-
-                                                    if (request.Body.CanRead) { request.EnableBuffering(); if (request.Body.CanSeek) { request.Body.Seek(0, SeekOrigin.Begin); } }
-
-                                                    try
+                                                    await serverStreamEmUso.WriteAsync(Encoding.UTF8.GetBytes(cabecalho));
+                                                    if (request.Body.CanRead)
                                                     {
-                                                        await serverStreamEmUso.WriteAsync(Encoding.UTF8.GetBytes(cabecalho));
-                                                        if (request.Body.CanRead)
-                                                        {
-                                                            await Task.Delay(site.MsAtrasoEnvioBodyReq);
-                                                            await request.Body.CopyToAsync(site.BufferReq, [serverStreamEmUso, memoryReq], context.RequestAborted);
-                                                        }
-                                                        if (serverStreamEmUso.CanWrite) { await serverStreamEmUso.FlushAsync(); }
+                                                        await Task.Delay(site.MsAtrasoEnvioBodyReq);
+                                                        await request.Body.CopyToAsync(site.BufferReq, [serverStreamEmUso, memoryReq], context.RequestAborted);
                                                     }
-                                                    catch (Exception ex) { site.Exception = ex; }
-                                                    await memoryReq.FlushAsync();
+                                                    if (serverStreamEmUso.CanWrite) { await serverStreamEmUso.FlushAsync(); }
+                                                }
+                                                catch (Exception ex) { site.Exception = ex; }
+                                                await memoryReq.FlushAsync();
+
+                                                try
+                                                {
+                                                    using StreamReader readerReq = new(memoryReq.Extrair(response.Headers.ContentType, response.Headers.ContentEncoding));
+                                                    site.ReqBody = await readerReq.ReadToEndAsync();
+                                                }
+                                                catch (InvalidDataException ex)
+                                                {
+                                                    site.Exception ??= ex;
+                                                    memoryReq.Seek(0, SeekOrigin.Begin);
+                                                    using StreamReader readerReq = new(memoryReq);
+                                                    site.ReqBody = await readerReq.ReadToEndAsync();
+                                                }
+
+                                                if (site.Exception != null) { throw new("Falha durante a requisição", site.Exception); }
+                                            }, context.RequestAborted));
+
+                                            using var memoryResp = new MemoryStream();
+                                            var serverResponse = new HttpResponseFromListener(serverStreamEmUso, serverStream, context, true);
+                                            var headersResposta = serverResponse.Headers.ToDictionary(h => h.Key, h => h.Value, scr);
+
+                                            response.StatusCode = serverResponse.StatusCode;
+
+                                            if (site.UrlsDestinos.Length <= 1 || response.StatusCode < StatusCodes.Status400BadRequest)
+                                            {
+                                                site.RespHeadersPreAjuste = JsonConvert.SerializeObject(headersResposta.OrderBy(h => h.Key).ToDictionary(scr),
+                                                    Formatting.None, new JsonSerializerSettings() { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
+                                                headersResposta = site.ProcessarHeaders(headersResposta, site.ResponseHeadersAdicionais);
+
+                                                foreach (var header in headersResposta.Where(h => h.Value.Count != 0))
+                                                { if (!response.Headers.TryAdd(header.Key, header.Value)) { response.Headers.Append(header.Key, header.Value); } }
+
+                                                if (response.Headers.Location.Count == 0)
+                                                {
+                                                    absolutePathUrlOrigemRedirect = null;
 
                                                     try
                                                     {
-                                                        using StreamReader readerReq = new(memoryReq.Extrair(response.Headers.ContentType, response.Headers.ContentEncoding));
-                                                        site.ReqBody = await readerReq.ReadToEndAsync();
+                                                        if (response.Body.CanWrite && serverResponse.Body.CanRead)
+                                                        { await serverResponse.Body.CopyToAsync(site.BufferResp, serverResponse.ContentLength, [response.Body, memoryResp], context.RequestAborted); }
+                                                    }
+                                                    catch (Exception ex) { site.Exception ??= ex; }
+
+                                                    try { await Task.WhenAny(tarefasAsync); context.RequestAborted.ThrowIfCancellationRequested(); }
+                                                    catch (Exception ex) { site.Exception ??= ex; }
+
+                                                    await serverResponse.CompleteAsync(tcpClient);
+                                                    await memoryResp.FlushAsync();
+
+                                                    try
+                                                    {
+                                                        using StreamReader readerResp = new(memoryResp.Extrair(response.Headers.ContentType, response.Headers.ContentEncoding));
+                                                        site.RespBody = await readerResp.ReadToEndAsync();
                                                     }
                                                     catch (InvalidDataException ex)
                                                     {
                                                         site.Exception ??= ex;
-                                                        memoryReq.Seek(0, SeekOrigin.Begin);
-                                                        using StreamReader readerReq = new(memoryReq);
-                                                        site.ReqBody = await readerReq.ReadToEndAsync();
+                                                        memoryResp.Seek(0, SeekOrigin.Begin);
+                                                        using StreamReader readerResp = new(memoryResp);
+                                                        site.RespBody = await readerResp.ReadToEndAsync();
                                                     }
 
-                                                    if (site.Exception != null) { throw new("Falha durante a requisição", site.Exception); }
-                                                }, context.RequestAborted));
-
-                                                using var memoryResp = new MemoryStream();
-                                                var serverResponse = new HttpResponseFromListener(serverStreamEmUso, serverStream, context, true);
-                                                var headersResposta = serverResponse.Headers.ToDictionary(h => h.Key, h => h.Value, scr);
-
-                                                response.StatusCode = serverResponse.StatusCode;
-
-                                                if (site.UrlsDestinos.Length <= 1 || response.StatusCode < StatusCodes.Status400BadRequest)
-                                                {
-                                                    site.RespHeadersPreAjuste = JsonConvert.SerializeObject(headersResposta.OrderBy(h => h.Key).ToDictionary(scr),
-                                                        Formatting.None, new JsonSerializerSettings() { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
-                                                    headersResposta = site.ProcessarHeaders(headersResposta, site.ResponseHeadersAdicionais);
-
-                                                    foreach (var header in headersResposta.Where(h => h.Value.Count != 0))
-                                                    { if (!response.Headers.TryAdd(header.Key, header.Value)) { response.Headers.Append(header.Key, header.Value); } }
-
-                                                    if (response.Headers.Location.Count == 0)
+                                                    if (site.Exception != null)
                                                     {
-                                                        absolutePathUrlOrigemRedirect = null;
-
-                                                        try
+                                                        if (!response.HasStarted && response.StatusCode < StatusCodes.Status400BadRequest)
                                                         {
-                                                            if (response.Body.CanWrite && serverResponse.Body.CanRead)
-                                                            { await serverResponse.Body.CopyToAsync(site.BufferResp, serverResponse.ContentLength, [response.Body, memoryResp], context.RequestAborted); }
-                                                        }
-                                                        catch (Exception ex) { site.Exception ??= ex; }
-
-                                                        try { await Task.WhenAny(tarefasAsync); context.RequestAborted.ThrowIfCancellationRequested(); }
-                                                        catch (Exception ex) { site.Exception ??= ex; }
-
-                                                        await serverResponse.CompleteAsync(tcpClient);
-                                                        await memoryResp.FlushAsync();
-
-                                                        try
-                                                        {
-                                                            using StreamReader readerResp = new(memoryResp.Extrair(response.Headers.ContentType, response.Headers.ContentEncoding));
-                                                            site.RespBody = await readerResp.ReadToEndAsync();
-                                                        }
-                                                        catch (InvalidDataException ex)
-                                                        {
-                                                            site.Exception ??= ex;
-                                                            memoryResp.Seek(0, SeekOrigin.Begin);
-                                                            using StreamReader readerResp = new(memoryResp);
-                                                            site.RespBody = await readerResp.ReadToEndAsync();
+                                                            response.StatusCode = site.Exception.Contains(typeof(TimeoutException)) ?
+                                                                StatusCodes.Status504GatewayTimeout : StatusCodes.Status500InternalServerError;
                                                         }
 
-                                                        if (site.Exception != null)
+                                                        if (site.UrlsDestinos.Length <= 1 || response.HasStarted)
                                                         {
-                                                            if (!response.HasStarted && response.StatusCode < StatusCodes.Status400BadRequest)
-                                                            {
-                                                                response.StatusCode = site.Exception.Contains(typeof(TimeoutException)) ?
-                                                                    StatusCodes.Status504GatewayTimeout : StatusCodes.Status500InternalServerError;
-                                                            }
-
-                                                            if (site.UrlsDestinos.Length <= 1 || response.HasStarted)
-                                                            {
-                                                                throw new Exception(response.HasStarted ? "A requisição foi encerrada." : "Nenhuma alternativa de conexão respondeu.",
-                                                                    site.Exception);
-                                                            }
+                                                            throw new Exception(response.HasStarted ? "A requisição foi encerrada." : "Nenhuma alternativa de conexão respondeu.",
+                                                                site.Exception);
                                                         }
                                                     }
+                                                }
+                                                else
+                                                {
+                                                    if (absolutePathUrlOrigemRedirect == null) { absolutePathUrlOrigemRedirect = pathUrlDestino; }
                                                     else
                                                     {
-                                                        if (absolutePathUrlOrigemRedirect == null) { absolutePathUrlOrigemRedirect = pathUrlDestino; }
-                                                        else
+                                                        if (CharReservadosUrlRegex().Replace(pathUrlDestino, "/")
+                                                                .StartsWith(CharReservadosUrlRegex().Replace(absolutePathUrlOrigemRedirect, "/")))
                                                         {
-                                                            if (CharReservadosUrlRegex().Replace(pathUrlDestino, "/")
-                                                                    .StartsWith(CharReservadosUrlRegex().Replace(absolutePathUrlOrigemRedirect, "/")))
-                                                            {
-                                                                if (pathUrlAtual != null && CharReservadosUrlRegex().Replace(absolutePathUrlOrigemRedirect, "/")
-                                                                        .StartsWith(CharReservadosUrlRegex().Replace(pathUrlAtual, "/")))
-                                                                { pathUrlAtual = null; }
-                                                            }
-
-                                                            absolutePathUrlOrigemRedirect = null;
+                                                            if (pathUrlAtual != null && CharReservadosUrlRegex().Replace(absolutePathUrlOrigemRedirect, "/")
+                                                                    .StartsWith(CharReservadosUrlRegex().Replace(pathUrlAtual, "/")))
+                                                            { pathUrlAtual = null; }
                                                         }
+
+                                                        absolutePathUrlOrigemRedirect = null;
                                                     }
                                                 }
                                             }
                                         }
-
-                                        await response.CompleteAsync();
-                                        if (tarefasAsync.Count != 0) { await Task.WhenAny(tarefasAsync); }
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        if (!response.HasStarted && response.StatusCode < StatusCodes.Status400BadRequest) { response.StatusCode = StatusCodes.Status502BadGateway; }
-                                        site.Exception = site.Exception != null ? new AggregateException(site.Exception, ex) : ex;
                                     }
 
-                                    try { if (site.Exception != null || serverStream.DataAvailable) { await serverStreamEmUso.DisposeAsync(); } } catch (ObjectDisposedException) { }
+                                    await response.CompleteAsync();
+                                    if (tarefasAsync.Count != 0) { await Task.WhenAny(tarefasAsync); }
                                 }
+                                catch (Exception ex)
+                                {
+                                    if (!response.HasStarted && response.StatusCode < StatusCodes.Status400BadRequest) { response.StatusCode = StatusCodes.Status502BadGateway; }
+                                    site.Exception = site.Exception != null ? new AggregateException(site.Exception, ex) : ex;
+                                }
+
+                                try { if (site.Exception != null || serverStream.DataAvailable) { await serverStreamEmUso.DisposeAsync(); } } catch (ObjectDisposedException) { }
                             }
                         }
                     } while (!context.RequestAborted.IsCancellationRequested && site.UrlsDestinos.Length > 1 && response.StatusCode >= StatusCodes.Status400BadRequest);

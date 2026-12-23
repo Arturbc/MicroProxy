@@ -497,7 +497,8 @@ namespace MicroProxy.Models
             }
 
             cts?.Dispose();
-            var indexChunk = _httpPacote is HttpRequestFromListener ? -1 : internalBuffer[1..].ToArray().IndexOf((byte)'\r');
+            var indexChunk = _httpPacote is HttpRequestFromListener || _httpPacote.HttpContext.Response.Headers.TransferEncoding.ToString().Equals("chunked", StringComparison.OrdinalIgnoreCase)
+                ? -1 : internalBuffer[1..].ToArray().IndexOf((byte)'\r');
             var chunk = -1;
 
             if (indexChunk != -1)
@@ -597,15 +598,18 @@ namespace MicroProxy.Models
 
         public Task CommitAsync(CancellationToken cancellationToken = default)
         {
-            var json = JsonConvert.SerializeObject(_store);
-            var jsonBytes = Encoding.UTF8.GetBytes(json);
-            var protectedData = _protector.Protect(jsonBytes);
-            var cookieValue = $"{_sessionOptions.Cookie.Name}={_sessionId}-{Convert.ToBase64String(protectedData)}";
+            if (_store.Count != 0)
+            {
+                var json = JsonConvert.SerializeObject(_store);
+                var jsonBytes = Encoding.UTF8.GetBytes(json);
+                var protectedData = _protector.Protect(jsonBytes);
+                var cookieValue = $"{_sessionOptions.Cookie.Name}={_sessionId}-{Convert.ToBase64String(protectedData)}";
 
-            _context.Response.Headers.SetCookie = new StringValues([.. _context.Response.Headers.SetCookie.Append($"{cookieValue}; " +
+                _context.Response.Headers.SetCookie = new StringValues([.. _context.Response.Headers.SetCookie.Append($"{cookieValue}; " +
                 (_sessionOptions.IdleTimeout == TimeSpan.MaxValue ? "" : $"Max-Age={(int)_sessionOptions.IdleTimeout.TotalSeconds}; " +
                     $"Expires={DateTimeOffset.UtcNow.Add(_sessionOptions.IdleTimeout):ddd, dd MMM yyyy HH:mm:ss GMT}; ") + $"Path=/; HttpOnly; SameSite=Lax" +
                 (_sessionOptions.Cookie.SecurePolicy == CookieSecurePolicy.Always ? "; Secure" : ""))]);
+            }
 
             return Task.CompletedTask;
         }
